@@ -171,6 +171,32 @@ describe('Secrets Integration Tests', () => {
       expect(masked.metadata.password).toContain('***');
     });
 
+    it('should redact nested secret-shaped fields while keeping ordinary fields visible', () => {
+      const input = {
+        service: 'quoin-api',
+        enabled: true,
+        nested: {
+          apiKey: 'top-secret',
+          child: {
+            jwtSecret: 'nested-secret',
+            password: 'nested-password',
+            note: 'safe',
+          },
+        },
+        publicUrl: 'https://example.com',
+      };
+
+      const masked = maskingService.maskObject(input) as any;
+
+      expect(masked.service).toBe('quoin-api');
+      expect(masked.enabled).toBe(true);
+      expect(masked.publicUrl).toBe('https://example.com');
+      expect(masked.nested.apiKey).toBe('***');
+      expect(masked.nested.child.jwtSecret).toBe('***');
+      expect(masked.nested.child.password).toBe('***');
+      expect(masked.nested.child.note).toBe('safe');
+    });
+
     it('should handle arrays in object masking', () => {
       const input = {
         tokens: ['secret1', 'secret2', 'secret3'],
@@ -468,22 +494,39 @@ describe('Secrets Integration Tests', () => {
       unsubscribe2();
     });
 
-    it('should handle handler errors gracefully', async () => {
-      let errorHandlerCalled = false;
+    it('should surface handler errors and allow retry/recovery', async () => {
+      let attempts = 0;
 
       rotationService.onRotation('TEST_SECRET', async () => {
-        throw new Error('Handler error');
+        attempts += 1;
+        if (attempts === 1) {
+          throw new Error('Handler error');
+        }
       });
 
-      rotationService.onRotation('TEST_SECRET', async () => {
-        errorHandlerCalled = true;
-      });
-
-      // Should not throw despite handler error
+      await expect(rotationService.notifyRotation('TEST_SECRET', 'test')).rejects.toThrow('Handler error');
       await expect(rotationService.notifyRotation('TEST_SECRET', 'test')).resolves.not.toThrow();
-      
-      // Second handler should still be called
-      expect(errorHandlerCalled).toBe(true);
+      expect(attempts).toBe(2);
+    });
+
+    it('should make repeated rotation requests safe to retry while in flight', async () => {
+      let calls = 0;
+      let resolveHandler: (() => void) | undefined;
+
+      rotationService.onRotation('INFLIGHT_SECRET', async () => {
+        calls += 1;
+        await new Promise<void>((resolve) => {
+          resolveHandler = resolve;
+        });
+      });
+
+      const first = rotationService.notifyRotation('INFLIGHT_SECRET', 'first');
+      const second = rotationService.notifyRotation('INFLIGHT_SECRET', 'retry');
+
+      expect(calls).toBe(1);
+      resolveHandler?.();
+      await Promise.all([first, second]);
+      expect(calls).toBe(1);
     });
 
     it('should support bulk rotation notification', async () => {

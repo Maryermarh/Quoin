@@ -27,24 +27,9 @@ export type RotationHandler = (event: SecretRotatedEvent) => void | Promise<void
  *   2. **Trigger** a rotation notification (called by Vault renewer, cron, or
  *      an HTTP endpoint accessible only to operators).
  *
- * The service does NOT pull secrets from Vault itself – it only broadcasts the
+ * The service does NOT pull secrets from Vault itself ??" it only broadcasts the
  * signal.  The caller that detects a new secret version should call
  * `notifyRotation()` after updating the relevant in-memory values.
- *
- * Example (consumer):
- * ```ts
- * rotationService.onRotation('JWT_SECRET', async (evt) => {
- *   // Reload the new JWT_SECRET from process.env / config service
- *   await jwtAuthService.reloadSigningKey();
- *   logger.log(`JWT_SECRET reloaded at ${evt.rotatedAt}`);
- * });
- * ```
- *
- * Example (trigger from Vault renewer or HTTP endpoint):
- * ```ts
- * process.env['JWT_SECRET'] = newValue;          // already updated by loader
- * rotationService.notifyRotation('JWT_SECRET', 'vault-renewal');
- * ```
  */
 @Injectable()
 export class SecretsRotationService extends EventEmitter implements OnModuleInit {
@@ -53,8 +38,11 @@ export class SecretsRotationService extends EventEmitter implements OnModuleInit
   /** Registry of handlers keyed by secret name for quick lookup. */
   private readonly handlers = new Map<string, RotationHandler[]>();
 
+  /** In-flight rotation promises per secret key to make retries/concurrency safe. */
+  private readonly inFlight = new Map<string, Promise<void>>();
+
   onModuleInit(): void {
-    this.logger.log('SecretsRotationService initialised — rotation hooks ready');
+    this.logger.log('SecretsRotationService initialised ??" rotation hooks ready');
   }
 
   /**
@@ -88,10 +76,30 @@ export class SecretsRotationService extends EventEmitter implements OnModuleInit
    * Call this **after** the new secret value is already loaded into the
    * environment / config layer.
    *
-   * @param secretKey   The canonical env-var name that was rotated.
-   * @param reason      Optional context (e.g. `'vault-renewal'`, `'manual'`).
+   * Safe to retry: if a rotation is already in progress for the same key,
+   * the existing in-flight rotation is awaited instead of running handlers
+   * concurrently.
    */
   async notifyRotation(secretKey: string, reason?: string): Promise<void> {
+    const existing = this.inFlight.get(secretKey);
+    if (existing) {
+      this.logger.warn(
+        `Rotation already in progress for ${secretKey}; awaiting existing rotation (retry-safe)`,
+      );
+      return existing;
+    }
+
+    const run = this.doNotifyRotation(secretKey, reason).finally(() => {
+      if (this.inFlight.get(secretKey) === run) {
+        this.inFlight.delete(secretKey);
+      }
+    });
+
+    this.inFlight.set(secretKey, run);
+    return run;
+  }
+
+  private async doNotifyRotation(secretKey: string, reason?: string): Promise<void> {
     const event: SecretRotatedEvent = {
       secretKey,
       rotatedAt: new Date().toISOString(),
@@ -105,24 +113,21 @@ export class SecretsRotationService extends EventEmitter implements OnModuleInit
     const registeredHandlers = this.handlers.get(secretKey) ?? [];
 
     if (registeredHandlers.length === 0) {
-      this.logger.warn(
-        `No rotation handlers registered for secret: ${secretKey}`,
-      );
+      this.logger.warn(`No rotation handlers registered for secret: ${secretKey}`);
       return;
     }
 
-    await Promise.all(
-      registeredHandlers.map(async (handler) => {
-        try {
-          await handler(event);
-        } catch (err) {
-          // Handlers must not crash the rotation broadcast
-          this.logger.error(
-            `Rotation handler error for ${secretKey}: ${(err as Error).message}`,
-          );
-        }
-      }),
-    );
+    // Run handlers sequentially to avoid partial/interleaved credential state.
+    for (const handler of registeredHandlers) {
+      try {
+        await handler(event);
+      } catch (err) {
+        this.logger.error(
+          `Rotation handler error for ${secretKey}: ${(err as Error).message}`,
+        );
+        throw err;
+      }
+    }
 
     // Also emit on the EventEmitter bus for any direct `.on()` listeners
     this.emit('rotation', event);

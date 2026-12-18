@@ -42,9 +42,7 @@ export class SecretsMaskingService {
    * Regex patterns that match secret-looking substrings.
    * Each entry is [pattern, safeReplacement].
    */
-  private static readonly SECRET_PATTERNS: ReadonlyArray<
-    [RegExp, string]
-  > = [
+  private static readonly SECRET_PATTERNS: ReadonlyArray<[RegExp, string]> = [
     // Bearer / JWT in Authorization headers
     [/Bearer\s+[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]*/g, 'Bearer ***JWT***'],
     // Passwords embedded in connection URLs:  redis://:password@host or postgres://user:password@host
@@ -56,6 +54,27 @@ export class SecretsMaskingService {
     // Hex/base64 values that follow "secret", "token", "key" (case-insensitive)
     [/\b(secret|token|password|key)\b\s*[:=]\s*['"]?[A-Za-z0-9+/=_\-]{8,}['"]?/gi, '$1=***'],
   ];
+
+  private static readonly SECRET_KEY_PATTERN =
+    /(password|passwd|secret|token|api[-_]?key|authorization|cookie|private[-_]?key|credential|connection[-_]?string|access[-_]?key|session[-_]?token)/i;
+
+  private isSecretKey(key: string): boolean {
+    return SecretsMaskingService.SECRET_KEY_PATTERN.test(key);
+  }
+
+  private redactValue(value: unknown): unknown {
+    if (typeof value === 'string') return '***';
+    if (typeof value === 'number' || typeof value === 'boolean') return '***';
+    if (Array.isArray(value)) return value.map((item) => this.redactValue(item));
+    if (value !== null && typeof value === 'object') {
+      const result: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        result[k] = this.redactValue(v);
+      }
+      return result;
+    }
+    return value === null || value === undefined ? value : '***';
+  }
 
   /**
    * Mask any known secrets from a string.
@@ -101,6 +120,7 @@ export class SecretsMaskingService {
 
   /**
    * Deeply mask all string values inside a plain object.
+   * Secret-shaped keys are redacted regardless of their value.
    * Non-string, non-object values are returned as-is.
    * Arrays are traversed recursively.
    *
@@ -113,7 +133,11 @@ export class SecretsMaskingService {
     if (obj !== null && typeof obj === 'object') {
       const result: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
-        result[k] = this.maskObject(v);
+        if (this.isSecretKey(k)) {
+          result[k] = this.redactValue(v);
+        } else {
+          result[k] = this.maskObject(v);
+        }
       }
       return result;
     }

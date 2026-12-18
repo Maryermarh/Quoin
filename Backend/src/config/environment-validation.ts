@@ -3,6 +3,21 @@ import { plainToInstance } from 'class-transformer';
 import { validateSync } from 'class-validator';
 import { ConfigDto } from './config.dto';
 
+function normalizeEnvironmentValues(
+  values: Record<string, unknown>,
+): Record<string, unknown> {
+  const normalized: Record<string, unknown> = { ...values };
+
+  for (const [key, value] of Object.entries(normalized)) {
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      normalized[key] = trimmed === '' ? undefined : trimmed;
+    }
+  }
+
+  return normalized;
+}
+
 /**
  * Validate raw environment values before the rest of the Nest application is
  * created. This function intentionally has no DI or logging dependencies so it
@@ -11,7 +26,8 @@ import { ConfigDto } from './config.dto';
 export function validateEnvironment(
   values: Record<string, unknown>,
 ): Record<string, unknown> {
-  const config = plainToInstance(ConfigDto, values, {
+  const normalized = normalizeEnvironmentValues(values);
+  const config = plainToInstance(ConfigDto, normalized, {
     enableImplicitConversion: true,
   });
   const errors = validateSync(config, {
@@ -22,16 +38,16 @@ export function validateEnvironment(
     Object.values(error.constraints ?? {}),
   );
 
-  if (!values.REDIS_URL && !values.REDIS_HOST) {
+  if (!normalized.REDIS_URL && !normalized.REDIS_HOST) {
     messages.push(
       'Redis configuration missing: set REDIS_URL or (REDIS_HOST + REDIS_PORT)',
     );
   }
 
-  const nodeEnv = values.NODE_ENV;
+  const nodeEnv = normalized.NODE_ENV;
   if (nodeEnv === 'production') {
-    const jwtSecret = String(values.JWT_SECRET ?? '');
-    const dbPassword = String(values.DB_PASSWORD ?? '');
+    const jwtSecret = String(normalized.JWT_SECRET ?? '');
+    const dbPassword = String(normalized.DB_PASSWORD ?? '');
     const weakSecrets = [
       'default-secret-change-in-production',
       'secret',
@@ -42,16 +58,24 @@ export function validateEnvironment(
     ];
 
     if (weakSecrets.includes(jwtSecret)) {
-      messages.push('Production environment detected with weak or default JWT_SECRET. Set a strong, unique secret for production.');
+      messages.push(
+        'Production environment detected with weak or default JWT_SECRET. Set a strong, unique secret for production.',
+      );
     }
     if (weakSecrets.includes(dbPassword)) {
-      messages.push('Production environment detected with weak or default DB_PASSWORD. Set a strong, unique secret for production.');
+      messages.push(
+        'Production environment detected with weak or default DB_PASSWORD. Set a strong, unique secret for production.',
+      );
     }
     if (jwtSecret && jwtSecret.length < 32) {
-      messages.push(`JWT_SECRET must be at least 32 characters long in production (got ${jwtSecret.length})`);
+      messages.push(
+        `JWT_SECRET must be at least 32 characters long in production (got ${jwtSecret.length})`,
+      );
     }
     if (dbPassword && dbPassword.length < 16) {
-      messages.push(`DB_PASSWORD must be at least 16 characters long in production (got ${dbPassword.length})`);
+      messages.push(
+        `DB_PASSWORD must be at least 16 characters long in production (got ${dbPassword.length})`,
+      );
     }
   }
 
@@ -59,5 +83,5 @@ export function validateEnvironment(
     throw new Error(`Configuration validation failed: ${messages.join('; ')}`);
   }
 
-  return values;
+  return normalized;
 }

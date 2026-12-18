@@ -71,6 +71,8 @@ describe('StartupValidationService', () => {
       DB_HOST: 'localhost',
       DB_PORT: '5432',
       DB_DATABASE: 'stellara_db',
+      DB_PASSWORD: 'a-very-secure-db-password-16chars',
+      JWT_SECRET: 'a-very-secure-secret-key-that-is-at-least-32-chars',
       REDIS_URL: 'redis://localhost:6379',
       REDIS_HOST: undefined,
       REDIS_PORT: undefined,
@@ -91,8 +93,10 @@ describe('StartupValidationService', () => {
       const report = await service.validate({ failOnError: false });
 
       expect(report.success).toBe(true);
-      expect(report.checks).toHaveLength(3);
+      expect(report.checks).toHaveLength(4);
       expect(report.checks.every((c) => c.status === 'ok')).toBe(true);
+      const secretsCheck = report.checks.find((c) => c.name === 'required-secrets');
+      expect(secretsCheck?.status).toBe('ok');
     });
 
     it('should include database check details', async () => {
@@ -145,6 +149,45 @@ describe('StartupValidationService', () => {
       expect(report.totalTimeMs).toBeGreaterThanOrEqual(0);
     });
 
+
+
+    describe('required secrets check', () => {
+      it('should report missing required secrets by key without printing values', async () => {
+        const configMissing: Record<string, string | undefined> = {
+          ...defaultConfig,
+          JWT_SECRET: undefined,
+          DB_PASSWORD: '   ',
+        };
+        (configService.get as jest.Mock).mockImplementation((key: string) => configMissing[key]);
+
+        const report = await service.validate({ failOnError: false });
+        const secretsCheck = report.checks.find((c) => c.name === 'required-secrets');
+
+        expect(report.success).toBe(false);
+        expect(secretsCheck?.status).toBe('error');
+        expect(secretsCheck?.message).toContain('JWT_SECRET');
+        expect(secretsCheck?.message).toContain('DB_PASSWORD');
+        expect(secretsCheck?.message).not.toContain('super-secret');
+        expect(secretsCheck?.details).toEqual({
+          missingKeys: expect.arrayContaining(['JWT_SECRET', 'DB_PASSWORD']),
+        });
+      });
+
+      it('should fail when redis configuration is missing', async () => {
+        const configMissingRedis: Record<string, string | undefined> = {
+          ...defaultConfig,
+          REDIS_URL: undefined,
+          REDIS_HOST: undefined,
+        };
+        (configService.get as jest.Mock).mockImplementation((key: string) => configMissingRedis[key]);
+
+        const report = await service.validate({ failOnError: false });
+        const secretsCheck = report.checks.find((c) => c.name === 'required-secrets');
+
+        expect(secretsCheck?.status).toBe('error');
+        expect(secretsCheck?.message).toContain('REDIS_URL or REDIS_HOST');
+      });
+    });
     describe('database check', () => {
       it('should fail when database query throws', async () => {
         (dataSource.query as jest.Mock).mockRejectedValue(
@@ -310,8 +353,8 @@ describe('StartupValidationService', () => {
 
         const report = await service.validate({ failOnError: false });
 
-        // DB ok, Redis error, queue config ok
-        expect(report.checks.filter((c) => c.status === 'ok')).toHaveLength(2);
+        // DB ok, Redis error, queue config ok, required-secrets ok
+        expect(report.checks.filter((c) => c.status === 'ok')).toHaveLength(3);
         expect(report.checks.filter((c) => c.status === 'error')).toHaveLength(1);
       });
 

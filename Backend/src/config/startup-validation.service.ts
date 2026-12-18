@@ -61,10 +61,11 @@ export class StartupValidationService {
     const checks: DependencyCheckResult[] = [];
 
     // Run checks in parallel for faster startup
-    const [dbCheck, redisCheck, queueConfigCheck] = await Promise.allSettled([
+    const [dbCheck, redisCheck, queueConfigCheck, requiredSecretsCheck] = await Promise.allSettled([
       this.checkDatabase(timeoutMs),
       this.checkRedis(timeoutMs),
       Promise.resolve(this.checkQueueConfig()),
+      Promise.resolve(this.checkRequiredSecrets()),
     ]);
 
     if (dbCheck.status === 'fulfilled') checks.push(dbCheck.value);
@@ -88,6 +89,14 @@ export class StartupValidationService {
       name: 'queue-config',
       status: 'error',
       message: `Queue config check threw: ${(queueConfigCheck.reason as Error)?.message}`,
+      responseTimeMs: 0,
+    });
+
+    if (requiredSecretsCheck.status === 'fulfilled') checks.push(requiredSecretsCheck.value);
+    else checks.push({
+      name: 'required-secrets',
+      status: 'error',
+      message: `Required secrets check threw: ${(requiredSecretsCheck.reason as Error)?.message}`,
       responseTimeMs: 0,
     });
 
@@ -119,6 +128,42 @@ export class StartupValidationService {
     }
 
     return report;
+  }
+
+  /**
+   * Validate required secrets/config keys are present.
+   * Reports missing keys only (never values) for actionable startup diagnostics.
+   */
+  private checkRequiredSecrets(): DependencyCheckResult {
+    const start = Date.now();
+    const requiredKeys = ['JWT_SECRET', 'DB_HOST', 'DB_PASSWORD'];
+    const missing = requiredKeys.filter((key) => {
+      const value = this.configService.get<string>(key);
+      return typeof value !== 'string' || value.trim().length === 0;
+    });
+
+    const hasRedis = [this.configService.get<string>('REDIS_URL'), this.configService.get<string>('REDIS_HOST')]
+      .some((value) => typeof value === 'string' && value.trim().length > 0);
+    if (!hasRedis) {
+      missing.push('REDIS_URL or REDIS_HOST');
+    }
+
+    if (missing.length > 0) {
+      return {
+        name: 'required-secrets',
+        status: 'error',
+        message: `Missing required configuration: ${missing.join(', ')}`,
+        responseTimeMs: Date.now() - start,
+        details: { missingKeys: missing },
+      };
+    }
+
+    return {
+      name: 'required-secrets',
+      status: 'ok',
+      responseTimeMs: Date.now() - start,
+      details: { checkedKeys: [...requiredKeys, 'REDIS_URL|REDIS_HOST'] },
+    };
   }
 
   /**
